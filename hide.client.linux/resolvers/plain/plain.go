@@ -1,3 +1,5 @@
+// Modified for hide.me Desktop (2026-12-26): attributes with a non-zero default are always written to YAML, otherwise a zero value turned into the default when read back
+
 package plain
 
 import (
@@ -18,7 +20,7 @@ type RouteOps interface {
 }
 
 type Config struct {
-	Servers		[]string		`yaml:"servers,omitempty"`										// DNS server IP addresses
+	Servers		[]string		`yaml:"servers"`												// DNS server IP addresses
 }
 
 type Resolver struct {

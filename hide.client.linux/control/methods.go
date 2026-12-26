@@ -1,15 +1,19 @@
+// Modified for hide.me Desktop (2026-12-26): rejected patches change nothing, failed saves and token removals are reported, secrets are not logged
+
 package control
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	
@@ -25,6 +29,7 @@ const (
 	CodeConnect = "connect"
 	CodeDisconnect = "disconnect"
 	CodeToken = "token"
+	CodeSave = "save"
 )
 
 func ( s *Server ) configuration( writer http.ResponseWriter, request *http.Request ) {
@@ -41,19 +46,22 @@ func ( s *Server ) configuration( writer http.ResponseWriter, request *http.Requ
 			log.Println( "Serv: Configuration sent to", request.RemoteAddr )
 			s.connection.StateNotify( &connection.State{ Code: connection.ConfigurationGet, Timestamp: time.Now() } )
 		case "POST":
-			logBuffer := &bytes.Buffer{}
-			decoder := json.NewDecoder( io.TeeReader( io.LimitReader( request.Body, 65536 ), logBuffer ) )
 			s.connection.Lock(); defer s.connection.Unlock()
-			if err := decoder.Decode( s.connection.Config ); err != nil {
+			changed, err := s.connection.Config.Patch( json.NewDecoder( io.LimitReader( request.Body, 65536 ) ) )
+			if err != nil {
 				log.Println( "Serv: [ERR] Configuration POST failed:", err )
 				writer.WriteHeader( http.StatusBadRequest )
 				writer.Write( Result{ Error: &Error{ Code: CodeConfig, Message: err.Error() } }.Json() )
 				return
 			}
-			log.Println( "Serv: Configured from", request.RemoteAddr, "with", logBuffer.String() )
-			if err := s.serverConfiguration.SaveJson(); err != nil { log.Println( "Serv: [ERR] Configuration save failed:", err ) }
-			writer.WriteHeader( http.StatusOK )																											// Return 200 OK even though SaveJson might have failed. After all, configuration was updated
-			writer.Write( Result{ Result: true }.Json() )
+			log.Println( "Serv: Configured from", request.RemoteAddr, "changed:", strings.Join( changed, ", " ) )										// Log just the names, values may be secrets
+			result := Result{ Result: true }
+			if err := s.serverConfiguration.SaveJson(); err != nil {
+				log.Println( "Serv: [ERR] Configuration save failed:", err )
+				result.Error = &Error{ Code: CodeSave, Message: err.Error() }																			// The configuration was updated, but it won't survive a restart
+			}
+			writer.WriteHeader( http.StatusOK )
+			writer.Write( result.Json() )
 			s.connection.StateNotify( &connection.State{ Code: connection.ConfigurationSet, Timestamp: time.Now()} )
 		default: http.Error( writer, "not found", http.StatusNotFound )
 	}
@@ -243,7 +251,12 @@ func ( s *Server ) token( writer http.ResponseWriter, request *http.Request ) {
 		case "DELETE":
 			writer.Header().Add( "content-type", "application/json" )
 			s.connection.Lock(); defer s.connection.Unlock()
-			writer.Write( Result{ Result: os.Remove( s.connection.Config.Rest.AccessTokenPath ) }.Json() )
+			if err := os.Remove( s.connection.Config.Rest.AccessTokenPath ); err != nil && !errors.Is( err, os.ErrNotExist ) {							// A missing file is as good as a removed one
+				log.Println( "Serv: [ERR] Access-Token removal failed:", err )
+				writer.Write( Result{ Error: &Error{ Code: CodeToken, Message: err.Error() } }.Json() )
+				return
+			}
+			writer.Write( Result{ Result: true }.Json() )
 		case "GET":
 			writer.Header().Add( "content-type", "application/json" )
 			switch accessToken, err := s.connection.AccessTokenFetch( true ); err {
