@@ -4,8 +4,9 @@ Inoffizielle grafische Oberfläche für den quelloffenen
 [hide.me CLI VPN-Client](https://github.com/eventure/hide.client.linux) (WireGuard) –
 für alle gängigen Linux-Desktops: GNOME, KDE Plasma, Xfce, Cinnamon, MATE, Budgie, LXQt.
 
-> Kein offizielles Produkt der eVenture Ltd. Der VPN-Client selbst ist der unveränderte
-> hide.me-CLI-Quellcode (Version 0.9.14) im Ordner `hide.client.linux/`.
+> Kein offizielles Produkt der eVenture Ltd. Der VPN-Client selbst ist der hide.me-CLI-Quellcode
+> (Version 0.9.14) im Ordner `hide.client.linux/` mit wenigen
+> [Fehlerkorrekturen](#änderungen-am-mitgelieferten-client).
 
 ## So funktioniert es
 
@@ -167,11 +168,34 @@ hidemectl config '{"WireGuard":{"LeakProtection":true}}'
   der eigenen hide.me-CA (`CA.pem`).
   Bei hide.me gemeldet: [#62](https://github.com/eventure/hide.client.linux/issues/62).
 
+### Änderungen am mitgelieferten Client
+
+`hide.client.linux/` entspricht hide.me CLI 0.9.14 bis auf diese Korrekturen. Jede geänderte Datei nennt sie in der
+ersten Zeile (`Modified for hide.me Desktop` bzw. `Added for hide.me Desktop`):
+
+| Korrektur | Dateien |
+|---|---|
+| Eine ungültige Teilkonfiguration wird vollständig abgelehnt. Bisher blieben die Felder vor dem Fehler übernommen, und `"Rest": null` ließ spätere Anfragen abstürzen. | `connection/patch.go` (neu), `control/methods.go` |
+| Kann der Daemon seine Konfiguration nicht speichern, meldet er das (`"error": {"code": "save"}` neben `"result": true`). Die Datei wird in einem Schritt ersetzt, ein Schreibfehler zerstört den alten Inhalt nicht. | `configuration.go`, `control/methods.go` |
+| Lässt sich die Token-Datei nicht löschen, ist die Antwort ein Fehler. | `control/methods.go` |
+| Das Protokoll nennt nur noch die Namen geänderter Felder. Bisher standen Zugangstoken und Passwort im Klartext darin. | `control/methods.go` |
+| Der YAML-Export enthält auch Werte, die von der Voreinstellung auf `false`, `0` oder leer geändert wurden. Bisher fehlten sie, und beim Import galt wieder die Voreinstellung. | `rest/client.go`, `wireguard/link.go`, `resolvers/plain/plain.go` |
+
+Die App arbeitet auch mit dem unveränderten Programm von hide.me zusammen, dann aber ohne diese Korrekturen im Daemon.
+
+**Client aktualisieren:** Nach dem Übernehmen einer neuen hide.me-Version `./build.sh` und
+`python3 -I tests/test_daemon.py` ausführen. Der Test startet das gebaute Programm und schlägt fehl, wenn eine der
+Korrekturen verloren gegangen ist. Hat hide.me einen Fehler selbst behoben, kann die eigene Änderung entfallen.
+
 ## Sicherheit
 
 - Zugangstoken und Konfiguration liegen in `/var/lib/hideme/config.json` (nur root lesbar, 0600).
 - Den Daemon steuern darf nur, wer in der Gruppe `hideme` ist. Achtung: Wer den Socket benutzen darf,
   kann auch das Token auslesen – nimm nur vertrauenswürdige Benutzer in die Gruppe auf.
+- Das Daemon-Protokoll enthält keine Zugangsdaten mehr. **Bis einschließlich Version 1.0.2** schrieb der Daemon das
+  Zugangstoken bei jeder Anmeldung ins systemd-Journal; dort bleibt es, bis das Journal es verdrängt. Ob Einträge
+  vorhanden sind, zeigt `journalctl -u hideme-daemon | grep -c AccessToken`. Solche Protokolle nicht weitergeben –
+  Abmelden löscht das Token nur auf diesem Rechner und macht eine Kopie nicht ungültig.
 - Die systemd-Unit übernimmt die Härtung der Original-Unit (`ProtectSystem=strict`, `ProtectHome`,
   `NoNewPrivileges`, Systemaufruf-Filter …).
 - Root-Aktionen der App laufen ausschließlich über polkit (`systemctl` bzw. `pkexec hideme-helper`
@@ -191,7 +215,10 @@ hidemectl config '{"WireGuard":{"LeakProtection":true}}'
 
 ```bash
 python3 -I tests/test_api.py                    # API-Client und Hilfsfunktionen gegen einen simulierten Daemon
+python3 -I tests/test_ctl.py                    # hidemectl: Wiederholungen, Abmelden, Fehlermeldungen
+python3 -I tests/test_controller.py             # Steuerlogik der App, auch verspätete Antworten (braucht GTK, keine Anzeige)
 tests/run_ui_test.sh                            # Oberflächentest (unsichtbare Broadway-Anzeige, ca. 1 Minute)
+python3 -I tests/test_daemon.py build/hide.me        # Korrekturen am mitgelieferten Client, ohne Root und Internet
 python3 -I tests/test_real_binary.py build/hide.me   # gegen das echte hide.me-Programm, ohne Root
 python3 tests/mock_daemon.py /run/user/$UID/hm-mock.sock   # simulierter Daemon zum Ausprobieren
 ```
