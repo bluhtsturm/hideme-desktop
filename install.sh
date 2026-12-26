@@ -121,7 +121,18 @@ fi
 
 # --------------------------------------------------------------------------- hide.me bauen
 BIN="$SRC/build/hide.me"
-if [ ! -x "$BIN" ]; then
+REBUILD=0
+if [ -x "$BIN" ] && [ -n "$(find "$SRC/hide.client.linux" -type f -newer "$BIN" -print -quit)" ]; then
+    # Nach einer Aktualisierung des Quellcodes nicht das alte Programm weiterverwenden
+    if [ "$PACKAGE" = 0 ] && command -v go >/dev/null 2>&1; then
+        info "Der hide.me-Quellcode ist neuer als build/hide.me – das Programm wird neu gebaut."
+        REBUILD=1
+    else
+        warn "build/hide.me ist älter als der Quellcode in hide.client.linux/ – bitte neu bauen (./build.sh) oder das"
+        warn "Programm aus dem aktuellen Release verwenden, sonst fehlen Korrekturen am Daemon."
+    fi
+fi
+if [ ! -x "$BIN" ] || [ "$REBUILD" = 1 ]; then
     if ! command -v go >/dev/null 2>&1; then
         [ "$PACKAGE" = 1 ] && die "build/hide.me fehlt – zuerst ./build.sh ausführen"
         pkg="$(go_package || true)"

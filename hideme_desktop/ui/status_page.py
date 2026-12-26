@@ -227,7 +227,7 @@ class StatusView(Gtk.ScrolledWindow):
                 sub = f"Bereite Verbindung zu {name} vor …"
         elif phase == "reconnecting":
             secs = ctl.reconnect_in()
-            sub = "Verbindung unterbrochen – Kill-Switch schützt dich." if ctl.leak_protection else \
+            sub = "Verbindung unterbrochen – Kill-Switch schützt dich." if ctl.kill_switch_active else \
                 "Verbindung unterbrochen."
             if secs:
                 sub += f" Neuer Versuch in {secs} s."

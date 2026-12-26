@@ -1,5 +1,43 @@
 # Änderungen
 
+## Unveröffentlicht
+
+Fehlerbehebungen nach einer externen Durchsicht des Codes. Ein Teil betrifft den mitgelieferten hide.me-Client und
+wirkt erst mit einem neu gebauten Programm (`./build.sh`); siehe README, „Änderungen am mitgelieferten Client“.
+
+**Sicherheit**
+- Der Daemon schrieb Zugangstoken, Benutzername, Passwort und privaten Schlüssel im Klartext in sein Protokoll und damit
+  ins systemd-Journal. Er nennt jetzt nur noch die Namen geänderter Felder; App und `hidemectl log` blenden solche Werte
+  auch bei einem älteren Daemon aus. **Bereits geschriebene Einträge bleiben im Journal** (siehe README, „Sicherheit“).
+- Die App behauptete nach einem Verbindungsabbruch, der Kill-Switch schütze, auch wenn gar kein Routing mehr bestand
+  oder die Einstellung erst nach dem Verbindungsaufbau geändert wurde.
+- „Abgemeldet“ erscheint nur noch, wenn das Token wirklich entfernt ist, sonst „Abmeldung unvollständig“ mit Grund.
+
+**Daemon**
+- Eine ungültige Teilkonfiguration wird vollständig abgelehnt statt bis zum Fehler übernommen.
+- Schreibfehler beim Speichern der Konfiguration werden gemeldet und zerstören die vorhandene Datei nicht mehr.
+- Der YAML-Export verlor ausgeschaltete Optionen (z. B. IPv6, Kill-Switch, DoH); nach dem Import waren sie wieder an.
+
+**App**
+- Automatische Neuverbindung ausschalten beendet auch einen bereits geplanten Versuch.
+- Nach dem Wechsel der Steueradresse wirken Zustand, Verbindungswunsch und späte Antworten des alten Daemons nicht nach.
+- Eine unbrauchbare Steueradresse oder fehlende CA-Datei legte die Zustandsabfrage bis zum Neustart der App lahm.
+- Änderungen der Konfiguration während eines laufenden Abrufs gehen nicht mehr verloren.
+- Verspätete Antworten zeigen nicht mehr die VPN-Adresse nach dem Trennen oder die eigene Adresse als VPN-Adresse.
+- Der Import einer mit „Geheimnisse entfernen“ exportierten Konfiguration löschte den privaten WireGuard-Schlüssel.
+- Import und „Standardwerte wiederherstellen“ melden Erfolg erst nach der Bestätigung des Daemons.
+
+**hidemectl**
+- `connect --retries` wiederholt auch die Schritte vor dem Verbinden – wichtig beim Systemstart, wenn der Daemon noch
+  nicht bereit ist. Fehler, die sich durch Warten nicht ändern, brechen sofort ab.
+- `connect SERVER` trennt vor dem Umstellen des Servers, damit die Abmeldung an den bisherigen Server geht.
+- `ip` hielt das Programm nach einem Fehler bis zu 20 Sekunden offen.
+- `config` meldet ungültiges JSON verständlich, `logout` ein möglicherweise verbliebenes Token.
+
+**Installation und Entwicklung**
+- `install.sh` baut hide.me neu, wenn der Quellcode neuer ist als `build/hide.me`, statt das alte Programm zu übernehmen.
+- Neue Tests für Steuerlogik, `hidemectl` und die Korrekturen am Client.
+
 ## 1.0.2
 
 Ergebnis des ersten Praxistests mit echter VPN-Verbindung: zwei Fehler im hide.me-Daemon (CLI 0.9.14),

@@ -11,14 +11,11 @@ from .compat import (EntryRow, SwitchRow, alert, button_row, info_row, open_file
 
 
 def _strip_secrets(cfg):
+    """Entfernt Geheimnisse ganz – ein leerer Wert würde beim Import den vorhandenen löschen."""
     cfg = copy.deepcopy(cfg or {})
-    rest = cfg.get("Rest") or {}
     for key in ("AccessToken", "Password", "Username"):
-        if key in rest:
-            rest[key] = ""
-    wg = cfg.get("WireGuard") or {}
-    if "PrivateKey" in wg:
-        wg["PrivateKey"] = ""
+        (cfg.get("Rest") or {}).pop(key, None)
+    (cfg.get("WireGuard") or {}).pop("PrivateKey", None)
     return cfg
 
 
@@ -189,16 +186,18 @@ class ToolsWindow(Adw.Window):
                     # und das Passwort landete sonst im Klartext in der Daemon-Konfiguration.
                     patch["Rest"] = {k: v for k, v in patch["Rest"].items()
                                      if k not in ("APIVersion", "Domain", "Username", "Password")}
-                    if not patch["Rest"].get("AccessToken"):
-                        patch["Rest"].pop("AccessToken", None)
+                # Leere Geheimnisse (aus YAML-Dateien und älteren Exporten) sind Platzhalter, kein Löschauftrag
+                for section, key in (("Rest", "AccessToken"), ("WireGuard", "PrivateKey")):
+                    if section in patch and not patch[section].get(key):
+                        patch[section].pop(key, None)
                 if not patch:
                     toast(self.toasts, "Die Datei enthält keine verwertbare Konfiguration")
                     return
 
                 def resp(rid):
                     if rid == "import":
-                        self.ctl.update_config(patch)
-                        toast(self.toasts, "Konfiguration übernommen")
+                        self.ctl.update_config(
+                            patch, on_done=lambda: toast(self.toasts, "Konfiguration übernommen"))
                 alert(self, "Konfiguration übernehmen?",
                       f"Die Einstellungen aus „{path}“ ersetzen die aktuellen Werte "
                       f"({', '.join(patch)}).", [("cancel", "Abbrechen"), ("import", "Übernehmen")], resp,

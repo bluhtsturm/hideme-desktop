@@ -9,8 +9,10 @@ Dieses Modul hängt nur von der Python-Standardbibliothek ab, damit es auch von
 ``hidemectl`` (ohne GTK) genutzt werden kann.
 """
 
+import errno
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -33,6 +35,10 @@ EXTERNAL_IPS = "external ips"
 
 STATE_CODES = {CLEAN, ROUTED, CONNECTING, CONNECTED, DISCONNECTING, DPD_TIMEOUT}
 
+# Der unveränderte hide.me-Client 0.9.14 protokolliert jede Konfigurationsänderung samt Zugangstoken
+_LOGGED_SECRET_RE = re.compile(r'("(?:AccessToken|Username|Password|PrivateKey)"\s*:\s*")(?:[^"\\\n]|\\.)+',
+                               re.IGNORECASE)
+
 
 class ApiError(Exception):
     """Fehlerantwort des Daemons (JSON-RPC-Fehlerobjekt oder HTTP-Fehler)."""
@@ -49,11 +55,15 @@ class DaemonUnavailable(ApiError):
 
     def __init__(self, message, reason="unreachable"):
         super().__init__(message)
-        self.reason = reason  # "missing", "permission", "refused", "unreachable"
+        self.reason = reason  # "missing", "permission", "refused", "unreachable", "config"
 
 
 class Busy(ApiError):
     """Der Daemon führt gerade eine andere Operation aus (HTTP 409)."""
+
+
+class NotSaved(ApiError):
+    """Die Änderung gilt bereits, der Daemon konnte sie aber nicht dauerhaft speichern."""
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -83,6 +93,19 @@ class ControlClient:
         return self.address
 
     def _connection(self, timeout):
+        """Erzeugt die (noch nicht geöffnete) Verbindung; eine unbrauchbare Adresse ist ein ApiError."""
+        try:
+            return self._new_connection(timeout)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise DaemonUnavailable(f"Ungültige Steueradresse {self.address}: {e}", "config") from e
+
+    def _tls_context(self):
+        try:
+            return ssl.create_default_context(cafile=self.tls_ca)
+        except (OSError, ValueError) as e:
+            raise DaemonUnavailable(f"CA-Zertifikat {self.tls_ca} kann nicht geladen werden: {e}", "config") from e
+
+    def _new_connection(self, timeout):
         addr = self.address
         if addr.startswith("@"):
             return _UnixHTTPConnection("\0" + addr[1:], timeout)
@@ -90,7 +113,7 @@ class ControlClient:
             return _UnixHTTPConnection(addr, timeout)
         if addr.startswith("https://"):
             hostport = addr[len("https://"):].rstrip("/")
-            ctx = ssl.create_default_context(cafile=self.tls_ca) if self.tls_ca else ssl.create_default_context()
+            ctx = self._tls_context()
             if not self.tls_verify:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
@@ -120,7 +143,7 @@ class ControlClient:
         except (socket.timeout, TimeoutError) as e:
             conn.close()
             raise ApiError("Zeitüberschreitung bei der Kommunikation mit dem Daemon", "timeout") from e
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             conn.close()
             raise DaemonUnavailable(f"Daemon nicht erreichbar: {e}", "unreachable") from e
 
@@ -151,7 +174,10 @@ class ControlClient:
                 obj = None
         if isinstance(obj, dict) and obj.get("error"):
             err = obj["error"]
-            raise ApiError(err.get("message") or err.get("code") or "Unbekannter Fehler", err.get("code"), status)
+            message = err.get("message") or err.get("code") or "Unbekannter Fehler"
+            if err.get("code") == "save" and obj.get("result"):
+                raise NotSaved(f"Übernommen, aber nicht dauerhaft gespeichert: {message}", "save", status)
+            raise ApiError(message, err.get("code"), status)
         if status >= 400:
             raise ApiError(text or http.client.responses.get(status, str(status)), None, status)
         if isinstance(obj, dict):
@@ -177,6 +203,7 @@ class ControlClient:
         return json.loads(payload.decode("utf-8"))
 
     def set_configuration(self, patch):
+        """Überträgt eine Teilkonfiguration. Bei NotSaved gilt sie, übersteht aber keinen Neustart des Daemons."""
         return self.call("POST", "/configuration", patch, timeout=8)
 
     def route(self):
@@ -198,7 +225,13 @@ class ControlClient:
         return self.call("GET", "/token", timeout=timeout)
 
     def delete_token(self):
-        return self.call("DELETE", "/token", timeout=10)
+        """Löscht die Token-Datei des Daemons; eine bereits fehlende Datei ist kein Fehler."""
+        result = self.call("DELETE", "/token", timeout=10)
+        # Der unveränderte hide.me-Client 0.9.14 liefert einen Löschfehler als Ergebnis: {"Op", "Path", "Err"}
+        if isinstance(result, dict) and result.get("Err") not in (None, errno.ENOENT):
+            code = result["Err"]
+            reason = errno.errorcode.get(code, code) if isinstance(code, int) else code
+            raise ApiError(f"{result.get('Path')} konnte nicht gelöscht werden ({reason})", "token")
 
     def request_token(self, host, username, password, timeout=120):
         body = {"Host": host, "Username": username, "Password": password}
@@ -208,7 +241,7 @@ class ControlClient:
         status, _c, payload = self.request("GET", "/log", timeout=15)
         if status != 200:
             raise ApiError(f"HTTP {status}", status=status)
-        return payload.decode("utf-8", "replace")
+        return _LOGGED_SECRET_RE.sub(r"\1<entfernt>", payload.decode("utf-8", "replace"))
 
     # /serverList wird bewusst nicht angeboten: In hide.me 0.9.14 überschreibt der Abruf dauerhaft
     # die REST-Konfiguration des Daemons (siehe netinfo.py). Die Liste kommt direkt von api.hide.me.
@@ -238,7 +271,7 @@ class ControlClient:
         except ConnectionRefusedError as e:
             conn.close()
             raise DaemonUnavailable(f"Verbindung zu {self.address} abgelehnt", "refused") from e
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             conn.close()
             raise DaemonUnavailable(f"Daemon nicht erreichbar: {e}", "unreachable") from e
         return EventStream(conn)

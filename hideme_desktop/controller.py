@@ -46,6 +46,18 @@ def retry_busy(func, *args, attempts=15, **kwargs):
 R = retry_busy
 
 
+def put_config(api, patch):
+    """Überträgt eine Teilkonfiguration.
+
+    Ergebnis: None – oder der NotSaved-Fehler, wenn sie zwar gilt, der Daemon sie aber nicht speichern konnte.
+    """
+    try:
+        R(api.set_configuration, patch)
+    except A.NotSaved as e:
+        return e
+    return None
+
+
 def parse_go_time(text):
     """Go-Zeitstempel (RFC 3339 mit Nanosekunden) → datetime oder None."""
     if not text or text.startswith("0001-01-01"):
@@ -82,44 +94,20 @@ class Controller(GObject.Object):
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
-        self.api = self._make_api()
+        settings.connect_changed(self._settings_changed)
 
         self.available = False
         self.unavailable_reason = "Verbinde mit dem Daemon …"
         self.unavailable_kind = "unknown"
-        self.daemon_version = ""
-        self.state = {"code": A.CLEAN}
-        self.code = A.CLEAN
-        self.config = None
-        self.busy = None
-        self.want_connected = False
-        self.user_disconnected = False
-        self.reconnect_at = None
-        self.reconnect_attempt = 0
-        self.daemon_reconnect_until = 0.0
-        self.pending_changes = False
-        self._dirty = False
-        self.rx_rate = 0.0
-        self.tx_rate = 0.0
-        self._last_counters = None
-        self.ext_ip4 = None
-        self.ext_ip6 = None
-        self.ext_ip_checking = False
+        self._ext_ip_query = 0  # Kennung der jüngsten IP-Abfrage; Antworten auf ältere werden verworfen
+        self._new_session()
         self.events = []
         self.servers = []
         self.servers_error = None
         self.servers_loading = False
-        self.last_error = None
-        self.cancel_requested = False
-        self._repairing = False
         self._autoconnect_pending = False
-        self._have_state = False
 
-        self._ops = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hideme-op")
-        self._poller = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hideme-poll")
         self._bg = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="hideme-bg")
-        self._poll_inflight = False
-        self._config_fetch_inflight = False
         self._watch_stop = threading.Event()
         self._watch_thread = None
         self._watch_stream = None
@@ -133,6 +121,49 @@ class Controller(GObject.Object):
     def _make_api(self):
         return A.ControlClient(self.settings["control_address"], self.settings["control_tls_ca"] or None,
                                self.settings["control_tls_verify"])
+
+    def _new_session(self):
+        """Setzt alles zurück, was zu genau einem Daemon gehört, und erzeugt dessen API-Client.
+
+        Aufrufe an einen vorher eingestellten Daemon laufen in den alten Threads aus; ihre Rückmeldungen
+        verwirft _for_session.
+        """
+        self.api = self._make_api()
+        self.daemon_version = ""
+        self.state = {"code": A.CLEAN}
+        self.code = A.CLEAN
+        self._have_state = False
+        self.config = None
+        self.busy = None
+        self.want_connected = False
+        self.user_disconnected = False
+        self.cancel_requested = False
+        self.reconnect_at = None
+        self.reconnect_attempt = 0
+        self.daemon_reconnect_until = 0.0
+        self.pending_changes = False
+        self.last_error = None
+        self._dirty = False
+        self._routed_leak = None  # Kill-Switch-Einstellung des bestehenden Routings, falls sie inzwischen geändert ist
+        self._repairing = False
+        self.rx_rate = 0.0
+        self.tx_rate = 0.0
+        self._last_counters = None
+        self._reset_external_ip()
+        self._poll_inflight = False
+        self._config_fetch_inflight = False
+        self._config_outdated = False
+        self._ops = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hideme-op")
+        self._poller = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hideme-poll")
+
+    def _for_session(self, callback):
+        """Verpackt einen Callback so, dass er nach einem Wechsel der Steueradresse nichts mehr bewirkt."""
+        api = self.api
+
+        def guarded(*args):
+            if api is self.api:
+                callback(*args)
+        return guarded
 
     def start(self, autoconnect=False):
         self._autoconnect_pending = autoconnect
@@ -149,14 +180,25 @@ class Controller(GObject.Object):
             ex.shutdown(wait=False, cancel_futures=True)
 
     def set_control_address(self, address, tls_ca="", tls_verify=True):
-        self.settings["control_address"] = address
-        self.settings["control_tls_ca"] = tls_ca
-        self.settings["control_tls_verify"] = tls_verify
+        wanted = {"control_address": address, "control_tls_ca": tls_ca, "control_tls_verify": tls_verify}
+        if all(self.settings[key] == value for key, value in wanted.items()):
+            self.poll_now()  # derselbe Daemon – laufende Sitzung behalten
+            return
+        for key, value in wanted.items():
+            self.settings[key] = value
         self._stop_watch()
-        self.api = self._make_api()
-        self._have_state = False
+        for ex in (self._ops, self._poller):
+            ex.shutdown(wait=False)
+        self._new_session()
         self._set_unavailable("Verbinde mit dem Daemon …", "unknown")
+        self.emit("config-changed")
+        self.emit("changed")
         self.poll_now()
+
+    def _settings_changed(self, key, value):
+        if key == "auto_reconnect" and not value and self.reconnect_at:
+            self.reconnect_at = None
+            self.emit("changed")
 
     # ------------------------------------------------------------------ helpers
     def _idle(self, func, *args):
@@ -198,9 +240,10 @@ class Controller(GObject.Object):
             return False
         self.busy = label
         self.emit("changed")
+        op_finished = self._for_session(self._op_finished)
 
         def finished(fut):
-            self._idle(self._op_finished, fut, on_done, on_error)
+            self._idle(op_finished, fut, on_done, on_error)
         try:
             self._ops.submit(func).add_done_callback(finished)
         except RuntimeError:
@@ -232,6 +275,16 @@ class Controller(GObject.Object):
     @property
     def leak_protection(self):
         return bool(C.get(self.config, "WireGuard", "LeakProtection")) if self.config else True
+
+    @property
+    def _leak_applied(self):
+        """Kill-Switch-Einstellung, mit der das bestehende Routing aufgesetzt wurde (eine Änderung wirkt erst danach)."""
+        return self.leak_protection if self._routed_leak is None else self._routed_leak
+
+    @property
+    def kill_switch_active(self):
+        """True nur, wenn der Kill-Switch nachweislich gerade wirkt – im Zustand "clean" gibt es kein Routing."""
+        return self.available and self.config is not None and self.code != A.CLEAN and self._leak_applied
 
     @property
     def current_host(self):
@@ -268,7 +321,7 @@ class Controller(GObject.Object):
             return "reconnecting"
         if self.want_connected and (self.reconnect_at or self.daemon_reconnect_until > time.monotonic()):
             return "reconnecting"
-        if code == A.ROUTED and self.leak_protection:
+        if code == A.ROUTED and self._leak_applied:
             return "blocked"
         return "disconnected"
 
@@ -289,7 +342,8 @@ class Controller(GObject.Object):
         now = time.monotonic()
         if self.reconnect_at and now >= self.reconnect_at and not self.busy:
             self.reconnect_at = None
-            if self.want_connected and self.available and self.code in (A.ROUTED, A.CLEAN):
+            if self.want_connected and self.settings["auto_reconnect"] and self.available \
+                    and self.code in (A.ROUTED, A.CLEAN):
                 self.reconnect_attempt += 1
                 self._connect(self.current_host, auto=True)
         self.poll_now()
@@ -300,6 +354,7 @@ class Controller(GObject.Object):
             return
         self._poll_inflight = True
         api = self.api
+        poll_done = self._for_session(self._poll_done)
 
         def work():
             try:
@@ -310,18 +365,19 @@ class Controller(GObject.Object):
                 return "down", e
             except A.ApiError as e:
                 return "error", e
+            except Exception as e:
+                # Ohne Ergebnis bliebe _poll_inflight gesetzt und der Zustand würde nie wieder abgefragt
+                return "down", A.DaemonUnavailable(f"Unerwarteter Fehler: {e}")
 
         def done(fut):
-            self._idle(self._poll_done, api, fut.result())
+            self._idle(poll_done, fut.result())
         try:
             self._poller.submit(work).add_done_callback(done)
         except RuntimeError:
             self._poll_inflight = False
 
-    def _poll_done(self, api, result):
+    def _poll_done(self, result):
         self._poll_inflight = False
-        if api is not self.api:
-            return
         kind, value = result
         if kind == "down":
             self._set_unavailable(value.message, value.reason)
@@ -348,15 +404,11 @@ class Controller(GObject.Object):
         self.unavailable_reason = ""
         self._start_watch()
         self.refresh_config()
-        api = self.api
-
-        def ver():
-            return api.version()
 
         def got_version(v):
             self.daemon_version = v
             self.emit("changed")
-        self.run_bg(ver, got_version, lambda e: None)
+        self.run_bg(self.api.version, self._for_session(got_version), lambda e: None)
         if not self.servers or self._servers_cache_age() > SERVERLIST_MAX_AGE:
             self.refresh_servers()
         self.emit("changed")
@@ -368,6 +420,8 @@ class Controller(GObject.Object):
         code = st.get("code") or A.CLEAN
         self.state = st
         self.code = code
+        if code == A.CLEAN:
+            self._routed_leak = None
         now = time.monotonic()
         if code == A.CONNECTED:
             rx, tx = int(st.get("rx") or 0), int(st.get("tx") or 0)
@@ -377,10 +431,8 @@ class Controller(GObject.Object):
                     self.rx_rate = (rx - self._last_counters[1]) / dt
                     self.tx_rate = (tx - self._last_counters[2]) / dt
             self._last_counters = (now, rx, tx)
-            if st.get("external_ip"):
-                self.ext_ip4 = st.get("external_ip")
-            if st.get("external_ipv6"):
-                self.ext_ip6 = st.get("external_ipv6")
+            # external_ip(v6) aus dem Zustand nicht übernehmen: Bei bestehender Verbindung ermittelt der Daemon
+            # keine Adressen (siehe netinfo); steht dort eine, stammt sie noch aus der Zeit vor dem Tunnel.
         else:
             self._last_counters = None
             self.rx_rate = self.tx_rate = 0.0
@@ -403,6 +455,8 @@ class Controller(GObject.Object):
         self._maybe_schedule_reconnect()
 
     def _on_transition(self, old, new):
+        if A.CONNECTED in (old, new):
+            self._reset_external_ip()  # vor und nach dem Wechsel gelten verschiedene Adressen
         if new == A.CONNECTED:
             self.reconnect_attempt = 0
             self.reconnect_at = None
@@ -412,7 +466,6 @@ class Controller(GObject.Object):
             host = C.short_name(self.state.get("host") or self.current_host)
             self.emit("notify-user", "vpn-state", "VPN verbunden", f"Verbunden mit {host}")
         elif old == A.CONNECTED:
-            self.ext_ip4 = self.ext_ip6 = None
             ours = self.user_disconnected or self.busy in ("connect", "reconnect", "disconnect")
             if new == A.DISCONNECTING and not ours:
                 # Ohne vorheriges "dpd timeout" trennt der Daemon nur auf Anweisung eines anderen
@@ -423,8 +476,12 @@ class Controller(GObject.Object):
                           "Die Verbindung wurde von einem anderen Programm getrennt.")
             elif new != A.DPD_TIMEOUT and not ours:  # bei DPD meldet _on_event bereits
                 body = "Die Verbindung wurde unterbrochen."
-                if self.leak_protection:
+                if self.kill_switch_active:
                     body += " Der Kill-Switch blockiert ungeschützten Verkehr."
+                elif new == A.CLEAN or not self._leak_applied:
+                    body += " Dein Datenverkehr ist derzeit nicht geschützt."
+                else:
+                    body += " Ob der Kill-Switch ungeschützten Verkehr sperrt, ist nicht bestätigt."
                 if self.want_connected and self.settings["auto_reconnect"]:
                     body += " Es wird automatisch neu verbunden."
                 self.emit("notify-user", "vpn-state", "VPN getrennt", body)
@@ -450,6 +507,7 @@ class Controller(GObject.Object):
         self._watch_stop = threading.Event()
         stop = self._watch_stop
         api = self.api
+        on_event = self._for_session(self._on_event)
 
         def run():
             while not stop.is_set():
@@ -460,16 +518,20 @@ class Controller(GObject.Object):
                         break
                     continue
                 with self._watch_lock:
+                    if stop.is_set():  # während des Öffnens beendet – _stop_watch kannte diesen Strom noch nicht
+                        stream.close()
+                        break
                     self._watch_stream = stream
                 try:
                     for event in stream:
                         if stop.is_set():
                             break
-                        self._idle(self._on_event, event)
+                        self._idle(on_event, event)
                 finally:
                     stream.close()
                     with self._watch_lock:
-                        self._watch_stream = None
+                        if self._watch_stream is stream:
+                            self._watch_stream = None
                 if stop.wait(1):
                     break
                 self._idle(self.poll_now)
@@ -478,8 +540,8 @@ class Controller(GObject.Object):
         self._watch_thread.start()
 
     def _stop_watch(self):
-        self._watch_stop.set()
         with self._watch_lock:
+            self._watch_stop.set()
             stream = self._watch_stream
         if stream:
             stream.close()
@@ -509,8 +571,8 @@ class Controller(GObject.Object):
             self._apply_state(merged)
             self.poll_now()
         elif code == A.EXTERNAL_IPS:
-            if self.code == A.CONNECTED and not (ev.get("external_ip") or ev.get("external_ipv6")):
-                return  # leere Antwort des Daemons (siehe netinfo) – eigenes Ergebnis behalten
+            if self.code == A.CONNECTED:
+                return  # leer (siehe netinfo) oder noch vor dem Verbinden angefragt – eigenes Ergebnis behalten
             self.ext_ip_checking = False
             self.ext_ip4 = ev.get("external_ip") or None
             self.ext_ip6 = ev.get("external_ipv6") or None
@@ -526,13 +588,16 @@ class Controller(GObject.Object):
     # ------------------------------------------------------------------ configuration
     def refresh_config(self):
         if self._config_fetch_inflight:
+            self._config_outdated = True  # die laufende Antwort enthält die neue Änderung womöglich noch nicht
             return
         self._config_fetch_inflight = True
-        api = self.api
+        self._config_outdated = False
 
         def done(cfg):
             self._config_fetch_inflight = False
-            if api is self.api and isinstance(cfg, dict):
+            if self._config_outdated:
+                self.refresh_config()
+            elif isinstance(cfg, dict):
                 self.config = cfg
                 self.emit("config-changed")
                 self.emit("changed")
@@ -541,9 +606,9 @@ class Controller(GObject.Object):
         def failed(_exc):
             self._config_fetch_inflight = False
             if self.available:
-                GLib.timeout_add_seconds(2, lambda: (self.refresh_config(), False)[1])
+                GLib.timeout_add_seconds(2, self._for_session(self.refresh_config))
 
-        self.run_bg(api.get_configuration, done, failed)
+        self.run_bg(self.api.get_configuration, self._for_session(done), self._for_session(failed))
 
     def _repair_config(self, cfg):
         """Repariert eine durch den hide.me-Daemon selbst beschädigte REST-Konfiguration (siehe netinfo)."""
@@ -559,14 +624,18 @@ class Controller(GObject.Object):
         self.update_config(patch, quiet=True, on_done=done)
 
     def update_config(self, patch, quiet=False, on_done=None):
-        """Sendet eine (Teil-)Konfiguration an den Daemon und speichert sie dort."""
+        """Sendet eine (Teil-)Konfiguration an den Daemon und speichert sie dort.
+
+        ``on_done`` läuft erst, wenn der Daemon die Änderung bestätigt hat, und nicht bei einem Fehler.
+        """
         api = self.api
         reroute = C.patch_needs_reroute(patch)
+        old_leak = self.leak_protection
+        leak_changed = (patch.get("WireGuard") or {}).get("LeakProtection", old_leak) != old_leak
 
-        def work():
-            return R(api.set_configuration, patch)
-
-        def done(_res):
+        def done(not_saved):
+            if leak_changed and self.code != A.CLEAN and self._routed_leak is None:
+                self._routed_leak = old_leak
             if patch:
                 if reroute:
                     self._dirty = True
@@ -577,6 +646,8 @@ class Controller(GObject.Object):
             self.refresh_config()
             if on_done:
                 on_done()
+            if not_saved:
+                self._report_not_saved(not_saved, quiet)
             self.emit("changed")
 
         def failed(exc):
@@ -584,16 +655,26 @@ class Controller(GObject.Object):
             self._report_error("Einstellung konnte nicht übernommen werden", exc)
             self.refresh_config()
 
+        on_success, on_failure = self._for_session(done), self._for_session(failed)
+
         def finished(fut):
             exc = fut.exception()
             if exc is not None:
-                self._idle(failed, exc)
+                self._idle(on_failure, exc)
             else:
-                self._idle(done, fut.result())
+                self._idle(on_success, fut.result())
         try:
-            self._ops.submit(work).add_done_callback(finished)
+            self._ops.submit(put_config, api, patch).add_done_callback(finished)
         except RuntimeError:
             pass
+
+    def _report_not_saved(self, exc, quiet=False):
+        """Meldet eine Änderung, die nur im Arbeitsspeicher des Daemons gilt."""
+        if quiet:
+            self.emit("notice", "Der Daemon konnte seine Konfiguration nicht speichern – siehe Protokoll.")
+        else:
+            self.emit("error", "Einstellung nicht dauerhaft gespeichert",
+                      f"Die Änderung gilt nur bis zum nächsten Neustart des Daemons.\n\nDetails: {exc.message}")
 
     def _reroute_idle(self):
         """Wendet geänderte Routing-Einstellungen im Ruhezustand an."""
@@ -608,6 +689,7 @@ class Controller(GObject.Object):
 
         def done(_r):
             self._dirty = False
+            self._routed_leak = None
         self._run_op("config", work, done)
 
     # ------------------------------------------------------------------ actions
@@ -634,7 +716,7 @@ class Controller(GObject.Object):
         self._dirty = False
         api = self.api
         timeout = C.seconds(C.get(self.config, "Rest", "RestTimeout")) + 60
-        prev = {"code": None}
+        prev = {"code": None, "not_saved": None, "destroyed": False}
 
         def work():
             st = R(api.state)
@@ -642,18 +724,24 @@ class Controller(GObject.Object):
             if code in (A.CONNECTED, A.CONNECTING, A.DPD_TIMEOUT):
                 R(api.disconnect)
                 code = A.ROUTED
-            R(api.set_configuration, {"Rest": {"Host": host}})
+            prev["not_saved"] = put_config(api, {"Rest": {"Host": host}})
             if dirty and code == A.ROUTED:
                 R(api.destroy)
+                prev["destroyed"] = True
             return R(api.connect, timeout=timeout)
 
         def done(result):
             self.pending_changes = False
-            if isinstance(result, dict):
-                self._apply_state(result)
+            if dirty:
+                self._routed_leak = None  # Routing wurde neu aufgesetzt
+            self._apply_result(result)
             self.check_external_ip(quiet=True)
+            if prev["not_saved"]:
+                self._report_not_saved(prev["not_saved"], quiet=True)
 
         def failed(exc):
+            if prev["destroyed"]:
+                self._routed_leak = None  # auch ein gescheiterter Versuch hat das Routing neu aufgesetzt
             self._dirty = self._dirty or dirty
             msg = exc.message if isinstance(exc, A.ApiError) else str(exc)
             self.last_error = msg
@@ -682,6 +770,11 @@ class Controller(GObject.Object):
 
         self._run_op("reconnect" if auto else "connect", work, done, failed)
 
+    def _apply_result(self, result):
+        """Übernimmt den Zustand, den der Daemon mit dem Ergebnis einer Aktion liefert."""
+        if isinstance(result, dict):
+            self._apply_state(result)
+
     def _stop_wanting(self):
         self.want_connected = False
         self.user_disconnected = True
@@ -706,16 +799,18 @@ class Controller(GObject.Object):
         dirty = self._dirty
 
         def work():
-            if block:
-                R(api.disconnect)
-                if dirty:
-                    R(api.destroy)
-                    R(api.route)
-            else:
+            if not block:
+                return R(api.destroy)
+            result = R(api.disconnect)
+            if dirty:
                 R(api.destroy)
+                result = R(api.route)
+            return result
 
-        def done(_r):
+        def done(result):
             self._dirty = False
+            self._routed_leak = None
+            self._apply_result(result)
             if not block:
                 self.check_external_ip(quiet=True)
 
@@ -737,7 +832,11 @@ class Controller(GObject.Object):
             return
         self._stop_wanting()
         api = self.api
-        self._run_op("disconnect", lambda: R(api.destroy), lambda _r: self.check_external_ip(quiet=True))
+
+        def done(result):
+            self._apply_result(result)
+            self.check_external_ip(quiet=True)
+        self._run_op("disconnect", lambda: R(api.destroy), done)
 
     def block(self):
         """Aktiviert die Blockade ohne Verbindung (Routing + Kill-Switch)."""
@@ -768,15 +867,24 @@ class Controller(GObject.Object):
         api = self.api
         self._run_op("disconnect", lambda: R(api.shutdown))
 
+    def _reset_external_ip(self):
+        """Verwirft die angezeigten Adressen und die Antwort auf eine noch laufende Abfrage."""
+        self._ext_ip_query += 1
+        self.ext_ip4 = self.ext_ip6 = None
+        self.ext_ip_checking = False
+
     def check_external_ip(self, quiet=False):
         api = self.api
+        self._reset_external_ip()
+        query = self._ext_ip_query
         self.ext_ip_checking = True
-        self.ext_ip4 = self.ext_ip6 = None
         self.emit("changed")
 
         if self.code == A.CONNECTED:
             # Der Daemon fragt dafür DNS-Server ab, die nicht antworten – direkt durch den Tunnel fragen
             def got(ips):
+                if query != self._ext_ip_query:
+                    return
                 self.ext_ip_checking = False
                 self.ext_ip4, self.ext_ip6 = ips
                 self.emit("changed")
@@ -786,6 +894,8 @@ class Controller(GObject.Object):
             return
 
         def failed(exc):
+            if query != self._ext_ip_query:
+                return
             self.ext_ip_checking = False
             self.emit("changed")
             if not quiet:
@@ -793,11 +903,11 @@ class Controller(GObject.Object):
 
         def done(_r):
             # Ergebnis kommt asynchron als Ereignis "external ips"
-            GLib.timeout_add_seconds(15, self._ext_ip_timeout)
+            GLib.timeout_add_seconds(15, self._ext_ip_timeout, query)
         self.run_bg(api.external_ips, done, failed)
 
-    def _ext_ip_timeout(self):
-        if self.ext_ip_checking:
+    def _ext_ip_timeout(self, query):
+        if self.ext_ip_checking and query == self._ext_ip_query:
             self.ext_ip_checking = False
             self.emit("changed")
         return False
@@ -812,24 +922,23 @@ class Controller(GObject.Object):
             old = (cfg.get("Rest") or {}).get("AccessToken") or ""
             if old:
                 # Ein vorhandenes Token hätte bei der Anfrage Vorrang vor Benutzername/Passwort
-                R(api.set_configuration, {"Rest": {"AccessToken": ""}})
+                put_config(api, {"Rest": {"AccessToken": ""}})
             try:
                 token = R(api.request_token, host, username, password)
                 if not isinstance(token, str) or not token:
                     raise A.ApiError("Der Server hat kein Token geliefert")
             except Exception:
                 if old:
-                    R(api.set_configuration, {"Rest": {"AccessToken": old}})
+                    put_config(api, {"Rest": {"AccessToken": old}})
                 raise
-            R(api.set_configuration, {"Rest": {"AccessToken": token}})
-            return True
+            return put_config(api, {"Rest": {"AccessToken": token}})
 
-        def done(_r):
+        def done(not_saved):
             self._dirty = True
             if self.code == A.CONNECTED:
                 self.pending_changes = True
             self.refresh_config()
-            self.emit("notice", "Anmeldung erfolgreich – Zugangstoken gespeichert.")
+            self._report_token(not_saved, "Anmeldung erfolgreich – Zugangstoken gespeichert.")
             if on_done:
                 on_done()
 
@@ -850,31 +959,48 @@ class Controller(GObject.Object):
         def work():
             cur = R(api.get_configuration).get("Rest") or {}
             if not cur.get("Host"):
-                R(api.set_configuration, {"Rest": {"Host": host}})
+                put_config(api, {"Rest": {"Host": host}})
             token = R(api.token)
-            R(api.set_configuration, {"Rest": {"AccessToken": token}})
+            return put_config(api, {"Rest": {"AccessToken": token}})
 
-        def done(_r):
+        def done(not_saved):
             self.refresh_config()
-            self.emit("notice", "Zugangstoken erneuert.")
+            self._report_token(not_saved, "Zugangstoken erneuert.")
             if on_done:
                 on_done()
         self._run_op("login", work, done)
+
+    def _report_token(self, not_saved, success):
+        if not_saved:
+            self.emit("error", "Zugangstoken nicht dauerhaft gespeichert",
+                      "Das neue Zugangstoken gilt nur bis zum nächsten Neustart des Daemons.\n\n"
+                      f"Details: {not_saved.message}")
+        else:
+            self.emit("notice", success)
 
     def logout(self):
         api = self.api
 
         def work():
-            R(api.set_configuration, {"Rest": {"AccessToken": ""}})
+            problems = []
+            not_saved = put_config(api, {"Rest": {"AccessToken": ""}})
+            if not_saved:
+                problems.append("Das Zugangstoken steht noch in der gespeicherten Konfiguration und gilt nach einem "
+                                f"Neustart des Daemons wieder.\nDetails: {not_saved.message}")
             try:
                 R(api.delete_token)
-            except A.ApiError:
-                pass
+            except A.ApiError as e:
+                problems.append("Die Token-Datei des Daemons ließ sich nicht löschen; er kann sich damit weiterhin "
+                                f"anmelden.\nDetails: {e.message}")
+            return problems
 
-        def done(_r):
+        def done(problems):
             self._dirty = True
             self.refresh_config()
-            self.emit("notice", "Abgemeldet – Zugangstoken entfernt.")
+            if problems:
+                self.emit("error", "Abmeldung unvollständig", "\n\n".join(problems))
+            else:
+                self.emit("notice", "Abgemeldet – Zugangstoken entfernt.")
         self._run_op("login", work, done)
 
     # Serverliste -----------------------------------------------------------

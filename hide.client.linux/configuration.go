@@ -1,3 +1,5 @@
+// Modified for hide.me Desktop (2026-12-26): the configuration file gets replaced atomically
+
 package main
 
 import (
@@ -6,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 	
 	"github.com/eventure/hide.client.linux/connection"
@@ -104,9 +107,23 @@ func ( c *Configuration ) SaveJson() error {
 	if len(configurationFileName) == 0 { log.Println( "Conf: [WARN] No configuration filename set" ); return nil }
 	out, err := json.MarshalIndent( c, "", "\t" )
 	if err != nil { log.Println( "Conf: [ERR] Marshal failed with", err ); return err }
-	if err = os.WriteFile( configurationFileName, out, 0600 ); err != nil { log.Println( "Conf: [ERR] Save", configurationFileName, "failed with", err ); return err }
+	if err = replaceFile( configurationFileName, out ); err != nil { log.Println( "Conf: [ERR] Save", configurationFileName, "failed with", err ); return err }
 	log.Println( "Conf: Configurations saved to", configurationFileName )
 	return nil
+}
+
+// replaceFile writes a temporary file and renames it, so that a failed write ( e.g. on a full disk ) can not destroy the previous content
+func replaceFile( name string, content []byte ) ( err error ) {
+	if target, linkErr := filepath.EvalSymlinks( name ); linkErr == nil { name = target }
+	tmpName := name + ".tmp"
+	file, err := os.OpenFile( tmpName, os.O_WRONLY | os.O_CREATE | os.O_TRUNC, 0600 )
+	if err != nil { return }
+	defer func() { if err != nil { _ = os.Remove( tmpName ) } }()
+	_, err = file.Write( content )
+	if err == nil { err = file.Sync() }
+	if closeErr := file.Close(); err == nil { err = closeErr }
+	if err != nil { return }
+	return os.Rename( tmpName, name )
 }
 
 func ( c *Configuration ) Parse() ( err error ) {
