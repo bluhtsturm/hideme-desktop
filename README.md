@@ -61,7 +61,7 @@ cd hideme-desktop
 sudo ./install.sh
 ```
 
-Wer Go nicht installieren möchte, legt das hide.me-Programm aus dem Release vorher als `build/hide.me`
+Wer Go nicht installieren möchte, legt das hide.me-Programm aus demselben Release vorher als `build/hide.me`
 ab (`mkdir -p build && cp hide.me-0.9.14-linux-amd64 build/hide.me && chmod +x build/hide.me`).
 
 Das Skript

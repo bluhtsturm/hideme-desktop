@@ -1,9 +1,10 @@
 # Änderungen
 
-## Unveröffentlicht
+## 1.0.3
 
-Fehlerbehebungen nach einer externen Durchsicht des Codes. Ein Teil betrifft den mitgelieferten hide.me-Client und
-wirkt erst mit einem neu gebauten Programm (`./build.sh`); siehe README, „Änderungen am mitgelieferten Client“.
+Fehlerbehebungen nach einer externen Durchsicht des Codes. Ein Teil betrifft den mitgelieferten hide.me-Client (siehe
+README, „Änderungen am mitgelieferten Client“). Die Pakete enthalten ihn bereits; wer mit einem vorhandenen
+`build/hide.me` installiert, muss es neu bauen (`./build.sh`) oder durch das aus diesem Release ersetzen.
 
 **Sicherheit**
 - Der Daemon schrieb Zugangstoken, Benutzername, Passwort und privaten Schlüssel im Klartext in sein Protokoll und damit
