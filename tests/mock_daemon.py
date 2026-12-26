@@ -332,6 +332,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = json.loads(body or b"{}")
             if path == "/configuration":
                 D.merge(D.config, data)
+                # Wie der unveränderte hide.me 0.9.14 mit allen Werten – der API-Client muss Geheimnisse ausblenden
                 D.log(f"Serv: Configured from mock-client with {body.decode()[:200]}")
                 D.notify({"code": "configuration set", "timestamp": now_go()})
                 return self._send(200, json.dumps({"result": True}))
@@ -352,7 +353,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if self.path == "/token":
-            return self._result(None)
+            return self._result(True)
         self._send(404, "404 page not found\n", "text/plain")
 
 

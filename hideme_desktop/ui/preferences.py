@@ -455,8 +455,7 @@ class Preferences:
             rest["PortForward"] = {"enabled": False}
             patch = {"Rest": rest, "WireGuard": dict(C.DEFAULTS["WireGuard"]),
                      "Plain": dict(C.DEFAULTS["Plain"])}
-            self.ctl.update_config(patch)
-            self._toast("Standardwerte wiederhergestellt")
+            self.ctl.update_config(patch, on_done=lambda: self._toast("Standardwerte wiederhergestellt"))
         alert(self.dialog if hasattr(Adw, "AlertDialog") else self.window, "Standardwerte wiederherstellen?",
               "Alle Client-Optionen werden auf die Voreinstellungen von hide.me zurückgesetzt.",
               [("cancel", "Abbrechen"), ("reset", "Zurücksetzen")], resp, default="cancel", destructive="reset")

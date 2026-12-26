@@ -59,7 +59,9 @@ try:
     assert C.repair_patch(c.get_configuration()) is None
     assert C.repair_patch({"Rest": {"Host": "nl.hideservers.net", "Port": 432, "CA": "CA.pem",
                                     "APIVersion": "v1"}}) == {"Rest": {"Port": 432, "APIVersion": "v1.0.0"}}
-    assert "Conn: Connected" in c.log()
+    log = c.log()
+    assert "Conn: Connected" in log
+    assert tok not in log and '"AccessToken": "<entfernt>"' in log, log
     c.destroy()
     assert c.state()["code"] == "clean"
     time.sleep(0.3)
